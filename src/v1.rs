@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::io::{self, Read, Write};
@@ -479,7 +479,10 @@ impl Default for StoredConfig {
 struct NetworkIdentity {
     public_ip: Option<String>,
     public_ip_error: Option<String>,
+    public_ip_updated_at: Option<u64>,
     interfaces: Vec<Value>,
+    interfaces_error: Option<String>,
+    interfaces_updated_at: Option<u64>,
     updated_at: Option<u64>,
 }
 
@@ -1022,6 +1025,41 @@ fn lookup_public_ip()->Result<String,String>{
     }
     Err(last_error)
 }
+// A failed sample never erases the last successful observation. The
+// completion time describes the attempt; component timestamps describe freshness.
+fn merge_network_identity_sample(previous:&NetworkIdentity, interfaces:Result<Vec<Value>,String>, public_ip:Result<String,String>, now:u64)->NetworkIdentity{
+    let mut next=previous.clone();
+    match interfaces {
+        Ok(values)=>{next.interfaces=values;next.interfaces_error=None;next.interfaces_updated_at=Some(now);}
+        Err(error)=>next.interfaces_error=Some(error),
+    }
+    match public_ip {
+        Ok(address)=>{next.public_ip=Some(address);next.public_ip_error=None;next.public_ip_updated_at=Some(now);}
+        Err(error)=>next.public_ip_error=Some(error),
+    }
+    next.updated_at=Some(now);
+    next
+}
+
+#[derive(Default)]
+struct NetworkRefreshSchedule {
+    completed:Option<Instant>,
+    in_flight:bool,
+}
+impl NetworkRefreshSchedule {
+    fn due(&self,now:Instant,enabled:bool,seconds:u64)->bool{
+        !self.in_flight && match self.completed {
+            None=>true, // one initial sample, even when auto refresh is off
+            Some(last)=>enabled && now.saturating_duration_since(last)>=Duration::from_secs(seconds),
+        }
+    }
+    fn start(&mut self){self.in_flight=true;}
+    fn complete(&mut self,now:Instant){self.in_flight=false;self.completed=Some(now);}
+}
+struct NetworkRefresh {
+    interfaces:Result<Vec<Value>,String>,
+    waiters:Vec<u64>,
+}
 fn topbar_selectable_ip(value:&str)->bool{
     match value.parse::<IpAddr>() {
         Ok(IpAddr::V4(address))=>!address.is_loopback()&&!address.is_unspecified(),
@@ -1042,7 +1080,7 @@ fn interface_topbar_label(name:&str,family:&str)->&'static str{
 }
 fn network_identity_topbar_options(identity:&NetworkIdentity)->Vec<Value>{
     let mut options=Vec::new();
-    if let Some(public_ip)=identity.public_ip.as_deref(){options.push(json!({"key":"public","label":"Public IP","address":public_ip,"detail":"Internet-facing address","icon":"globe"}));}
+    if let Some(public_ip)=identity.public_ip.as_deref(){options.push(json!({"key":"public","label":"Public IP","address":public_ip,"detail":if identity.public_ip_error.is_some(){"Internet-facing address (last known; lookup failed)"}else{"Internet-facing address"},"icon":"globe"}));}
     for interface in &identity.interfaces {
         let name=interface.get("name").and_then(Value::as_str).unwrap_or("Interface");
         let addresses=interface.get("addresses").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1059,7 +1097,7 @@ fn network_identity_topbar_options(identity:&NetworkIdentity)->Vec<Value>{
     options
 }
 fn network_identity_value(identity:&NetworkIdentity)->Value{
-    json!({"publicIp":identity.public_ip,"publicIpError":identity.public_ip_error,"interfaces":identity.interfaces,"topbarOptions":network_identity_topbar_options(identity),"updatedAt":identity.updated_at})
+    json!({"publicIp":identity.public_ip,"publicIpError":identity.public_ip_error,"publicIpUpdatedAt":identity.public_ip_updated_at,"interfaces":identity.interfaces,"interfacesError":identity.interfaces_error,"interfacesUpdatedAt":identity.interfaces_updated_at,"topbarOptions":network_identity_topbar_options(identity),"updatedAt":identity.updated_at})
 }
 
 fn network_identity_topbar_item(identity:&NetworkIdentity,selected_source:&str)->Value{
@@ -1071,6 +1109,9 @@ fn network_identity_topbar_item(identity:&NetworkIdentity,selected_source:&str)-
     let selected_address=selected.and_then(|option|option.get("address")).and_then(Value::as_str).unwrap_or("Unavailable");
     let selected_label=selected.and_then(|option|option.get("label")).and_then(Value::as_str).unwrap_or("Network");
     let selected_icon=selected.and_then(|option|option.get("icon")).and_then(Value::as_str).unwrap_or("globe");
+    let stale=selected.map(|option|if option.get("key").and_then(Value::as_str)==Some("public"){identity.public_ip_error.is_some()}else{identity.interfaces_error.is_some()}).unwrap_or(false);
+    let display_address=if stale{format!("{selected_address}*")}else{selected_address.to_string()};
+    let tooltip=if stale{format!("{selected_label} · {selected_address} (last known; refresh failed)")}else{format!("{selected_label} · {selected_address}")};
     let menu_items=options.iter().enumerate().take(24).map(|(index,option)|{
         let address=option.get("address").and_then(Value::as_str).unwrap_or("");
         json!({
@@ -1085,10 +1126,10 @@ fn network_identity_topbar_item(identity:&NetworkIdentity,selected_source:&str)-
     json!({
         "id":"target-monitor:network-identity",
         "title":"Network Identity",
-        "tooltip":format!("{selected_label} · {selected_address}"),
+        "tooltip":tooltip,
         "size":{"width":124,"height":44},
         "icon":selected_icon,
-        "content":{"type":"text","label":selected_address,"tone":"accent","fontSize":10},
+        "content":{"type":"text","label":display_address,"tone":"accent","fontSize":10},
         "menu":{"items":menu_items}
     })
 }
@@ -1112,6 +1153,10 @@ fn network_identity_change_details(previous:&NetworkIdentity,next:&NetworkIdenti
     let keys=old.keys().chain(new.keys()).cloned().collect::<BTreeSet<_>>();
     let mut changes=Vec::new();
     for key in keys.iter(){
+        // A first successful observation establishes its own baseline, even
+        // when the other component had already been sampled successfully.
+        if key=="Public IP" && previous.public_ip.is_none(){continue;}
+        if key!="Public IP" && previous.interfaces_updated_at.is_none() && previous.interfaces.is_empty(){continue;}
         let before=old.get(key).map(String::as_str).unwrap_or("—");
         let after=new.get(key).map(String::as_str).unwrap_or("—");
         if before!=after{changes.push(format!("{key}: {before} → {after}"));}
@@ -1152,17 +1197,86 @@ fn handle_network_identity_change(output:&mpsc::Sender<Value>,history:&HistorySt
     if notification{emit_network_identity_notification(output,&details);}
 }
 
-fn host_request(input:&mut impl Read, output:&mpsc::Sender<Value>, request_id:&mut u64, method:&'static str, params:Value)->Result<Value,String>{
-    let id=*request_id; *request_id+=1;
-    send_outbound(output,PluginHostRequest{message_type:"plugin.request",request_id:id,method,params})?;
-    loop {
-        let payload=read_frame(input)?;
-        if let Ok(response)=serde_json::from_slice::<HostResponse>(&payload) {
-            if response.request_id==id { return if response.ok {Ok(response.result)} else {Err(response.error)}; }
+// Only the reader thread touches stdin. The dispatcher owns all host RPCs,
+// preserving requests that arrive while a plugin-initiated RPC is outstanding.
+struct HostInput {
+    frames:mpsc::Receiver<Result<Vec<u8>,String>>,
+    pending:VecDeque<HostRequest>,
+}
+impl HostInput {
+    fn start()->Self{
+        let (tx,frames)=mpsc::channel();
+        thread::spawn(move||{
+            let stdin=io::stdin();let mut input=stdin.lock();
+            loop{
+                let frame=read_frame(&mut input);
+                let failed=frame.is_err();
+                if tx.send(frame).is_err()||failed{break;}
+            }
+        });
+        Self{frames,pending:VecDeque::new()}
+    }
+    fn next_request(&mut self,timeout:Duration)->Result<Option<HostRequest>,String>{
+        if let Some(request)=self.pending.pop_front(){return Ok(Some(request));}
+        match self.frames.recv_timeout(timeout){
+            Ok(frame)=>{
+                let payload=frame?;
+                let request:HostRequest=serde_json::from_slice(&payload).map_err(|e|format!("invalid host.request: {e}"))?;
+                if request.message_type!="host.request"{return Err("unexpected host message type".into());}
+                Ok(Some(request))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)=>Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected)=>Err("failed to read plugin frame length: host disconnected".into()),
+        }
+    }
+    fn wait_response(&mut self,id:u64)->Result<Value,String>{
+        loop{
+            let payload=self.frames.recv().map_err(|_|"host disconnected".to_string())??;
+            let value:Value=serde_json::from_slice(&payload).map_err(|e|format!("invalid host message: {e}"))?;
+            match value.get("type").and_then(Value::as_str){
+                Some("host.request")=>self.pending.push_back(serde_json::from_value(value).map_err(|e|format!("invalid host.request: {e}"))?),
+                Some("host.response")=>{
+                    let response:HostResponse=serde_json::from_value(value).map_err(|e|format!("invalid host.response: {e}"))?;
+                    if response.request_id!=id{return Err("unexpected host response id".into());}
+                    return if response.ok{Ok(response.result)}else{Err(response.error)};
+                }
+                _=>return Err("unexpected host message type".into()),
+            }
         }
     }
 }
-fn pick_alert_sound(input:&mut impl Read,output:&mpsc::Sender<Value>,request_id:&mut u64)->Result<Value,String>{
+fn host_request(input:&mut HostInput, output:&mpsc::Sender<Value>, request_id:&mut u64, method:&'static str, params:Value)->Result<Value,String>{
+    let id=*request_id; *request_id+=1;
+    send_outbound(output,PluginHostRequest{message_type:"plugin.request",request_id:id,method,params})?;
+    input.wait_response(id)
+}
+fn begin_network_refresh(input:&mut HostInput,output:&mpsc::Sender<Value>,request_id:&mut u64,result_tx:&mpsc::Sender<Result<String,String>>,waiters:Vec<u64>)->NetworkRefresh{
+    // Host interface enumeration stays on the dispatcher. The potentially
+    // slow Internet request does not block status, monitoring or API calls.
+    let interfaces=host_request(input,output,request_id,"network.interfaces",json!({})).and_then(|result|
+        result.get("interfaces").and_then(Value::as_array).cloned().ok_or_else(||"invalid network.interfaces result".to_string()));
+    let tx=result_tx.clone();
+    thread::spawn(move||{let _=tx.send(lookup_public_ip());});
+    NetworkRefresh{interfaces,waiters}
+}
+fn finish_network_refresh(store:&Arc<Mutex<MonitorStore>>,input:&mut HostInput,output:&mpsc::Sender<Value>,request_id:&mut u64,refresh:NetworkRefresh,public_ip:Result<String,String>)->Result<(),String>{
+    let (identity,history)={
+        let mut guard=store.lock().map_err(|_|"monitor state lock poisoned".to_string())?;
+        let previous=guard.network_identity.clone();
+        let next=merge_network_identity_sample(&previous,refresh.interfaces,public_ip,now_ms());
+        handle_network_identity_change(output,&guard.history,&guard.config,&previous,&next);
+        guard.network_identity=next;
+        emit_surfaces(output,&guard)?;
+        (network_identity_value(&guard.network_identity),guard.history.clone())
+    };
+    send_outbound(output,PluginEvent{message_type:"plugin.event",event:"monitor.network.identity.updated",payload:identity.clone()})?;
+    for id in refresh.waiters{
+        send_outbound(output,PluginResponse{message_type:"plugin.response",request_id:id,ok:true,result:identity.clone(),error:String::new()})?;
+    }
+    let _=save_history(input,output,request_id,&history);
+    Ok(())
+}
+fn pick_alert_sound(input:&mut HostInput,output:&mpsc::Sender<Value>,request_id:&mut u64)->Result<Value,String>{
     let picked=host_request(input,output,request_id,"file.open",json!({"filters":[{"name":"Alert sound","extensions":["mp3","wav"]}]}))?;
     if picked.get("opened")!=Some(&Value::Bool(true)){return Ok(json!({"selected":false}));}
     let path_text=picked.get("path").and_then(Value::as_str).ok_or_else(||"host file.open did not return a path".to_string())?;
@@ -1177,14 +1291,14 @@ fn pick_alert_sound(input:&mut impl Read,output:&mpsc::Sender<Value>,request_id:
     Ok(json!({"selected":true,"filename":filename,"mime":mime,"dataUrl":format!("data:{mime};base64,{}",BASE64_STANDARD.encode(bytes)),"sizeBytes":metadata.len()}))
 }
 
-fn load_config(input:&mut impl Read,output:&mpsc::Sender<Value>,request_id:&mut u64)->Result<Option<StoredConfig>,String>{
+fn load_config(input:&mut HostInput,output:&mpsc::Sender<Value>,request_id:&mut u64)->Result<Option<StoredConfig>,String>{
     let result=host_request(input,output,request_id,"storage.get",json!({"key":STORAGE_KEY}))?;
     match result.get("value") { None|Some(Value::Null)=>Ok(None), Some(v)=>serde_json::from_value(v.clone()).map(Some).map_err(|e|format!("invalid stored Target Monitor config: {e}")) }
 }
-fn save_config(input:&mut impl Read,output:&mpsc::Sender<Value>,request_id:&mut u64,config:&StoredConfig)->Result<(),String>{
+fn save_config(input:&mut HostInput,output:&mpsc::Sender<Value>,request_id:&mut u64,config:&StoredConfig)->Result<(),String>{
     host_request(input,output,request_id,"storage.set",json!({"key":STORAGE_KEY,"value":config}))?; Ok(())
 }
-fn ensure_config_loaded(store:&Arc<Mutex<MonitorStore>>,input:&mut impl Read,output:&mpsc::Sender<Value>,request_id:&mut u64)->Result<(),String>{
+fn ensure_config_loaded(store:&Arc<Mutex<MonitorStore>>,input:&mut HostInput,output:&mpsc::Sender<Value>,request_id:&mut u64)->Result<(),String>{
     let (config,migrated)=match load_config(input,output,request_id)? {
         Some(mut c)=>{let migrated=migrate_legacy_rule_names(&mut c);(normalize_config(c)?,migrated)},
         None=>(default_config(),false)
@@ -1192,16 +1306,17 @@ fn ensure_config_loaded(store:&Arc<Mutex<MonitorStore>>,input:&mut impl Read,out
     if migrated { save_config(input,output,request_id,&config)?; }
     store.lock().map_err(|_|"monitor state lock poisoned".to_string())?.replace_config(config); Ok(())
 }
-fn load_history(input:&mut impl Read,output:&mpsc::Sender<Value>,request_id:&mut u64)->Result<Vec<HistoryEvent>,String>{
+fn load_history(input:&mut HostInput,output:&mpsc::Sender<Value>,request_id:&mut u64)->Result<Vec<HistoryEvent>,String>{
     let result=host_request(input,output,request_id,"storage.get",json!({"key":HISTORY_STORAGE_KEY}))?;
     match result.get("value"){None|Some(Value::Null)=>Ok(Vec::new()),Some(value)=>serde_json::from_value(value.clone()).map_err(|e|format!("invalid stored Target Monitor history: {e}"))}
 }
-fn save_history(input:&mut impl Read,output:&mpsc::Sender<Value>,request_id:&mut u64,history:&HistoryState)->Result<(),String>{
-    if !history.dirty.load(Ordering::Acquire){return Ok(());}
+fn save_history(input:&mut HostInput,output:&mpsc::Sender<Value>,request_id:&mut u64,history:&HistoryState)->Result<(),String>{
+    if !history.dirty.swap(false,Ordering::AcqRel){return Ok(());}
     let events=history.snapshot();
-    host_request(input,output,request_id,"storage.set",json!({"key":HISTORY_STORAGE_KEY,"value":events}))?;
-    history.dirty.store(false,Ordering::Release);
-    Ok(())
+    match host_request(input,output,request_id,"storage.set",json!({"key":HISTORY_STORAGE_KEY,"value":events})){
+        Ok(_)=>Ok(()),
+        Err(error)=>{history.dirty.store(true,Ordering::Release);Err(error)}
+    }
 }
 fn history_source_text(event:&HistoryEvent)->&str{if event.source_label.is_empty(){&event.source}else{&event.source_label}}
 fn history_text(event:&HistoryEvent)->String{
@@ -1950,6 +2065,8 @@ fn main()->Result<(),String>{
     let ready:HostReady=serde_json::from_slice(&read_frame(&mut input)?).map_err(|e|format!("invalid host.ready: {e}"))?;
     if ready.message_type!="host.ready"||ready.plugin_id!=plugin_id||ready.api_version!=api_version{return Err("host.ready does not match plugin".into());}
     drop(handshake_output);
+    drop(input);
+    let mut input=HostInput::start();
     let (output_tx,output_rx)=mpsc::channel::<Value>();
     let writer=thread::spawn(move||{let stdout=io::stdout();let mut output=stdout.lock();while let Ok(value)=output_rx.recv(){write_frame_raw(&mut output,&value)?;}Ok::<(),String>(())});
     let store=Arc::new(Mutex::new(MonitorStore::new()));
@@ -1967,26 +2084,6 @@ fn main()->Result<(),String>{
             }
             guard.history.replace(events);
         }
-    }
-    if let Ok(result)=host_request(&mut input,&output_tx,&mut host_request_id,"network.interfaces",json!({})) {
-        if let Ok(mut guard)=store.lock() {
-            guard.network_identity.interfaces=result.get("interfaces").and_then(Value::as_array).cloned().unwrap_or_default();
-        }
-    }
-    {
-        let public_store=Arc::clone(&store);
-        let public_output=output_tx.clone();
-        thread::spawn(move||{
-            let result=lookup_public_ip();
-            if let Ok(mut guard)=public_store.lock() {
-                match result {
-                    Ok(address)=>{guard.network_identity.public_ip=Some(address);guard.network_identity.public_ip_error=None;}
-                    Err(error)=>{guard.network_identity.public_ip=None;guard.network_identity.public_ip_error=Some(error);}
-                }
-                guard.network_identity.updated_at=Some(now_ms());
-                let _=emit_surfaces(&public_output,&guard);
-            }
-        });
     }
     {
         let guard=store.lock().map_err(|_|"monitor state lock poisoned".to_string())?;
@@ -2079,33 +2176,36 @@ fn main()->Result<(),String>{
             if emit_surfaces(&http_output,&guard).is_err(){return;}
         });
     }
+    let mut schedule=NetworkRefreshSchedule::default();
+    let mut network_refresh:Option<NetworkRefresh>=None;
+    let (network_result_tx,network_result_rx)=mpsc::channel::<Result<String,String>>();
     loop {
-        let payload=match read_frame(&mut input){Ok(p)=>p,Err(e) if e.contains("failed to read plugin frame length")=>break,Err(e)=>return Err(e)};
-        let request:HostRequest=serde_json::from_slice(&payload).map_err(|e|format!("invalid host.request: {e}"))?;
-        if request.message_type!="host.request"{return Err("unexpected host message type".into());}
+        if let Ok(result)=network_result_rx.try_recv(){
+            if let Some(refresh)=network_refresh.take(){
+                finish_network_refresh(&store,&mut input,&output_tx,&mut host_request_id,refresh,result)?;
+                schedule.complete(Instant::now());
+            }
+        }
+        let due={
+            let guard=store.lock().map_err(|_|"monitor state lock poisoned".to_string())?;
+            schedule.due(Instant::now(),guard.config.network_identity_auto_refresh,guard.config.network_identity_refresh_seconds)
+        };
+        if due{
+            schedule.start();
+            network_refresh=Some(begin_network_refresh(&mut input,&output_tx,&mut host_request_id,&network_result_tx,Vec::new()));
+        }
+        let request=match input.next_request(Duration::from_millis(250)){
+            Ok(Some(request))=>request,Ok(None)=>continue,
+            Err(e) if e.contains("failed to read plugin frame length")=>break,Err(e)=>return Err(e)
+        };
         let response=match request.method.as_str(){
             "monitor.network.identity"=>{
-                let interfaces=host_request(&mut input,&output_tx,&mut host_request_id,"network.interfaces",json!({}));
-                match interfaces {
-                    Ok(interfaces)=>{
-                        let (public_ip,public_ip_error)=match lookup_public_ip(){Ok(address)=>(Some(address),None),Err(error)=>(None,Some(error))};
-                        let identity=NetworkIdentity{
-                            public_ip,public_ip_error,
-                            interfaces:interfaces.get("interfaces").and_then(Value::as_array).cloned().unwrap_or_default(),
-                            updated_at:Some(now_ms()),
-                        };
-                        if let Ok(mut guard)=store.lock(){
-                            let previous=guard.network_identity.clone();
-                            handle_network_identity_change(&output_tx,&guard.history,&guard.config,&previous,&identity);
-                            guard.network_identity=identity.clone();
-                            let _=emit_surfaces(&output_tx,&guard);
-                        }
-                        let history=store.lock().map_err(|_|"monitor state lock poisoned".to_string())?.history.clone();
-                        let _=save_history(&mut input,&output_tx,&mut host_request_id,&history);
-                        PluginResponse{message_type:"plugin.response",request_id:request.request_id,ok:true,result:network_identity_value(&identity),error:String::new()}
-                    }
-                    Err(error)=>PluginResponse{message_type:"plugin.response",request_id:request.request_id,ok:false,result:Value::Null,error}
+                if let Some(refresh)=network_refresh.as_mut(){refresh.waiters.push(request.request_id);}
+                else{
+                    schedule.start();
+                    network_refresh=Some(begin_network_refresh(&mut input,&output_tx,&mut host_request_id,&network_result_tx,vec![request.request_id]));
                 }
+                continue;
             }
             "monitor.clipboard.write"=>{
                 let text=request.params.get("text").and_then(Value::as_str).unwrap_or("");
@@ -2293,6 +2393,66 @@ fn main()->Result<(),String>{
     drop(output_tx); let _=writer.join(); Ok(())
 }
 
+#[cfg(test)]
+mod network_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_initial_disabled_and_interval_changes(){
+        let start=Instant::now();
+        let mut schedule=NetworkRefreshSchedule::default();
+        assert!(schedule.due(start,false,300));
+        schedule.start();
+        assert!(!schedule.due(start+Duration::from_secs(600),true,60));
+        schedule.complete(start);
+        assert!(!schedule.due(start+Duration::from_secs(600),false,60));
+        assert!(!schedule.due(start+Duration::from_secs(59),true,60));
+        assert!(schedule.due(start+Duration::from_secs(60),true,60));
+        assert!(!schedule.due(start+Duration::from_secs(60),true,300));
+        assert!(schedule.due(start+Duration::from_secs(300),true,300));
+        schedule.start();schedule.complete(start+Duration::from_secs(300));
+        assert!(!schedule.due(start+Duration::from_secs(301),true,60));
+    }
+
+    #[test]
+    fn failed_lookup_preserves_baseline_and_only_real_change_alerts(){
+        let first=merge_network_identity_sample(&NetworkIdentity::default(),Ok(vec![]),Ok("203.0.113.1".into()),1);
+        assert!(network_identity_change_details(&NetworkIdentity::default(),&first).is_empty());
+        let failed=merge_network_identity_sample(&first,Err("host unavailable".into()),Err("offline".into()),2);
+        assert_eq!(failed.public_ip.as_deref(),Some("203.0.113.1"));
+        assert_eq!(failed.public_ip_updated_at,Some(1));
+        assert_eq!(failed.interfaces_updated_at,Some(1));
+        assert_eq!(failed.updated_at,Some(2));
+        assert!(network_identity_change_details(&first,&failed).is_empty());
+        assert_eq!(network_identity_topbar_item(&failed,"public")["content"]["label"],"203.0.113.1*");
+        let same=merge_network_identity_sample(&failed,Ok(vec![]),Ok("203.0.113.1".into()),3);
+        assert!(network_identity_change_details(&failed,&same).is_empty());
+        assert!(same.public_ip_error.is_none());
+        let changed=merge_network_identity_sample(&failed,Ok(vec![]),Ok("203.0.113.2".into()),4);
+        assert_eq!(network_identity_change_details(&failed,&changed),vec!["Public IP: 203.0.113.1 → 203.0.113.2".to_string()]);
+        assert_eq!(changed.public_ip_updated_at,Some(4));
+    }
+
+    #[test]
+    fn first_success_after_startup_failure_is_not_an_alert(){
+        let failed=merge_network_identity_sample(&NetworkIdentity::default(),Err("host".into()),Err("offline".into()),1);
+        let first=merge_network_identity_sample(&failed,Ok(vec![json!({"name":"LAN","addresses":[{"family":"ipv4","address":"192.0.2.1"}]})]),Ok("203.0.113.1".into()),2);
+        assert!(network_identity_change_details(&failed,&first).is_empty());
+        let changed=merge_network_identity_sample(&first,Ok(vec![]),Ok("203.0.113.1".into()),3);
+        assert_eq!(network_identity_change_details(&first,&changed).len(),1);
+    }
+
+    #[test]
+    fn host_requests_are_not_lost_while_waiting_for_host_response(){
+        let (tx,frames)=mpsc::channel();
+        let mut input=HostInput{frames,pending:VecDeque::new()};
+        tx.send(Ok(serde_json::to_vec(&json!({"type":"host.request","requestId":8,"method":"monitor.status","params":{}})).unwrap())).unwrap();
+        tx.send(Ok(serde_json::to_vec(&json!({"type":"host.response","requestId":1,"ok":true,"result":{"interfaces":[]}})).unwrap())).unwrap();
+        assert_eq!(input.wait_response(1).unwrap(),json!({"interfaces":[]}));
+        assert_eq!(input.next_request(Duration::ZERO).unwrap().unwrap().request_id,8);
+        assert!(input.next_request(Duration::ZERO).unwrap().is_none());
+    }
+}
 #[cfg(test)]
 mod api_tests {
     use super::*;

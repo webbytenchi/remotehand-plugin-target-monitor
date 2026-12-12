@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.7.13 - 2026-12-12
+
+### Fixed
+- Network Identity now refreshes on the configured interval while Target Monitor is closed or another panel is active.
+- The top bar and Network Identity panel receive fresh observations from the running plugin instead of depending on a panel timer.
+- Failed public-IP or interface lookups preserve the last successful observation and mark stale data, avoiding false address-change alerts. The first successful observation establishes its own baseline.
+- Incoming host requests are retained while the plugin waits for a host response; history updates recorded during a storage write remain eligible for the next save.
+
+### Improved
+- Automatic and manual refreshes share an in-flight lookup; the next interval is measured from completion.
+- The public IP lookup runs independently of the request dispatcher.
+- Startup and manual refresh remain available with automatic refresh disabled.
+
+### Compatibility
+- Plugin API remains **v1**; no new RemoteHand Core changes or saved configuration migration are required.
+- Existing refresh intervals, top-bar address selection, monitoring and change-alert settings are retained.
+
+### Verification
+- Windows feature candidate: **79 Rust tests passed, 0 failed**, including four new regression tests.
+- Optimized Windows candidate build and ZIP packaging completed.
+- On RemoteHand v1.4.1, operator confirmed that the Network Identity timestamp advances while the panel is closed and that the VM public IP matches a fresh ipify lookup.
+- Live disabled-auto-refresh/manual behavior, real address-change alert delivery with a closed panel, and final release artifact verification are not claimed by these results.
+
 ## 0.7.12 - 2026-11-05
 
 ### Added

@@ -30,9 +30,13 @@ Introduced in Target Monitor v0.7.12 after Windows acceptance testing. Older Rem
 - Unknown target IDs are rejected by the plugin; invalid API views are not exposed. API route availability depends on the plugin being enabled.
 - Acceptance completed on Windows: 75 Rust unit tests passed; optimized Windows package built successfully; all seven read-only routes returned HTTP 200 with authenticated requests; TCP and HTTP live check results, per-target history and path parameters validated; requests without authorization returned HTTP 401; disabling Target Monitor removed its routes while System Monitor routes remained unaffected. Re-enable restored Target Monitor monitoring. Exact-main release build and final artifact checksum must be verified after merge.
 
+## Network Identity refresh (v0.7.13)
+
+Network Identity sampling is owned by the running plugin, not its panel. Startup takes an initial sample even with automatic refresh disabled. With automatic refresh enabled, the configured interval applies after each completed sample, including a manual refresh. Manual requests share a sample already in flight. Public-IP lookups run outside the IPC dispatcher; the host interface and storage requests remain serialized. A failed component retains its last successful observation, marks it as stale (asterisk on the top bar), and does not create a false address-change event. The first successful observation of each component establishes a baseline. The panel receives snapshot updates from the plugin. Windows testing on RemoteHand v1.4.1 confirmed that the timestamp advances with the Target Monitor panel closed and that the public IP matches a fresh ipify request from the same machine. All 79 Rust tests passed on the feature candidate. Live change-alert delivery, disabled-auto-refresh behavior and final versioned package verification are separate acceptance checks.
+
 ## Current release
 
-**Target Monitor v0.7.12** includes the seven-route, authenticated, read-only monitoring API and retains all v0.7.11 functionality. See the changelog for compatibility and acceptance details.
+**Target Monitor v0.7.13** fixes background Network Identity refresh and retains the seven-route, authenticated, read-only monitoring API introduced in v0.7.12. See the changelog for compatibility and acceptance details.
 
 It preserves the proven Host Monitor Ping foundation while adding:
 
