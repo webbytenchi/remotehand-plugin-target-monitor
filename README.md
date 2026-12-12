@@ -30,6 +30,10 @@ Introduced in Target Monitor v0.7.12 after Windows acceptance testing. Older Rem
 - Unknown target IDs are rejected by the plugin; invalid API views are not exposed. API route availability depends on the plugin being enabled.
 - Acceptance completed on Windows: 75 Rust unit tests passed; optimized Windows package built successfully; all seven read-only routes returned HTTP 200 with authenticated requests; TCP and HTTP live check results, per-target history and path parameters validated; requests without authorization returned HTTP 401; disabling Target Monitor removed its routes while System Monitor routes remained unaffected. Re-enable restored Target Monitor monitoring. Exact-main release build and final artifact checksum must be verified after merge.
 
+## Network Identity refresh (development)
+
+Network Identity sampling is owned by the running plugin, not its panel. Startup takes an initial sample even with automatic refresh disabled. With automatic refresh enabled, the configured interval applies after each completed sample, including a manual refresh. Manual requests share a sample already in flight. Public-IP lookups run outside the IPC dispatcher; the host interface and storage requests remain serialized. A failed component retains its last successful observation, marks it as stale (asterisk on the top bar), and does not create a false address-change event. The first successful observation of each component establishes a baseline. The panel receives snapshot updates from the plugin. Windows acceptance with the panel closed and existing alert sound/notification delivery remains required before release.
+
 ## Current release
 
 **Target Monitor v0.7.12** includes the seven-route, authenticated, read-only monitoring API and retains all v0.7.11 functionality. See the changelog for compatibility and acceptance details.
